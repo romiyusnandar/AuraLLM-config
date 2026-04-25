@@ -1,154 +1,169 @@
 """
-AuraLLM - Data Loading Pipeline (with Disk Cache)
+AuraLLM - Data Pipeline
+Supports:
+- Pretraining from tokenized .npy files
+- SFT with response-only loss masking
 """
-import os
-import hashlib
+
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
 import torch
-from torch.utils.data import Dataset, DataLoader
-from transformers import AutoTokenizer
-from datasets import load_dataset
-
-from .config import AuraLLMConfig
+from torch.utils.data import Dataset
 
 
-class TextDataset(Dataset):
-    """Tokenized text dataset for language model training."""
-    
+def format_instruction_prompt(instruction: str, input_text: str = "") -> str:
+    instruction = (instruction or "").strip()
+    input_text = (input_text or "").strip()
+
+    if input_text:
+        return (
+            "Di bawah ini adalah instruksi.\n\n"
+            f"### Instruksi:\n{instruction}\n\n"
+            f"### Input:\n{input_text}\n\n"
+            "### Respons:\n"
+        )
+
+    return (
+        "Di bawah ini adalah instruksi.\n\n"
+        f"### Instruksi:\n{instruction}\n\n"
+        "### Respons:\n"
+    )
+
+
+class PretrainTokenDataset(Dataset):
+    """
+    Dataset for pretraining from tokenized .npy file.
+    Expected shape: (N, seq_len)
+    """
+    def __init__(self, npy_path: str | Path):
+        self.npy_path = str(npy_path)
+        self.data = np.load(self.npy_path, mmap_mode="r")
+
+    def __len__(self) -> int:
+        return self.data.shape[0]
+
+    def __getitem__(self, idx: int) -> torch.Tensor:
+        return torch.tensor(self.data[idx], dtype=torch.long)
+
+
+def collate_pretrain_batch(batch: List[torch.Tensor]) -> torch.Tensor:
+    return torch.stack(batch, dim=0)
+
+
+class SFTDataset(Dataset):
+    """
+    Generic SFT dataset with response-only labels.
+    Supports common formats such as:
+    - instruction / input / output
+    - instruction / output
+    - prompt / response
+    """
     def __init__(
         self,
-        config: AuraLLMConfig,
-        split: str = "train",
-        tokenizer=None,
-        max_samples: int | None = None,
+        hf_data,
+        tokenizer,
+        max_len: int = 256,
+        extra_examples: Optional[List[Dict[str, str]]] = None,
     ):
-        self.config = config
-        self.seq_len = config.max_seq_len
-        
-        # Load tokenizer
-        self.tokenizer = tokenizer or AutoTokenizer.from_pretrained("gpt2")
-        self.tokenizer.pad_token = self.tokenizer.eos_token
-        
-        # ===== SISTEM CACHE: Simpan hasil tokenisasi ke disk =====
-        # Buat nama file cache unik berdasarkan dataset + split + jumlah sample
-        cache_id = f"{config.dataset_name}_{split}_{max_samples}_{config.max_seq_len}"
-        cache_hash = hashlib.md5(cache_id.encode()).hexdigest()[:10]
-        cache_dir = os.path.join("cache_tokens")
-        os.makedirs(cache_dir, exist_ok=True)
-        cache_path = os.path.join(cache_dir, f"cached_{cache_hash}.pt")
-        
-        # Cek apakah file cache sudah ada
-        if os.path.exists(cache_path):
-            print(f"⚡ CACHE DITEMUKAN! Memuat data instan dari: {cache_path}")
-            self.data = torch.load(cache_path, weights_only=True)
-            print(f"✅ Dataset ready (dari cache): {len(self.data)} sequences")
-            return  # Langsung selesai tanpa tokenisasi!
-        
-        # ===== Kalau belum ada cache, tokenisasi dari awal =====
-        print(f"📥 Loading dataset: {config.dataset_name} ({split})...")
-        
-        # Load dataset
-        if config.dataset_name == "roneneldan/TinyStories":
-            ds = load_dataset(config.dataset_name, split=split, trust_remote_code=True)
-            text_key = "text"
-        else:
-            ds = load_dataset(config.dataset_name, split=split, trust_remote_code=True)
-            # Try common text column names
-            text_key = "text"
-            if text_key not in ds.column_names:
-                for key in ["content", "story", "sentence", "document"]:
-                    if key in ds.column_names:
-                        text_key = key
-                        break
-        
-        if max_samples:
-            ds = ds.select(range(min(max_samples, len(ds))))
-        
-        print(f"📊 Tokenizing {len(ds)} examples...")
-        
-        import array
-        # Detect GPU for keepalive pings
-        _keepalive_device = None
-        if torch.cuda.is_available():
-            _keepalive_device = torch.device("cuda")
-            print("   (GPU keepalive aktif — Colab nggak akan matiin sesi)")
-        
-        # Tokenize all texts and concatenate into one big sequence
-        # We use an array of 32-bit unsigned integers to save memory instead of a Python list
-        all_tokens = array.array('I')
-        for i, example in enumerate(ds):
-            tokens = self.tokenizer.encode(
-                example[text_key],
-                add_special_tokens=True,
+        self.samples: List[Dict[str, torch.Tensor]] = []
+        self.tokenizer = tokenizer
+        self.max_len = max_len
+        skipped = 0
+
+        combined = list(hf_data)
+        if extra_examples:
+            combined.extend(extra_examples)
+
+        for ex in combined:
+            prompt, answer = self._build_prompt_and_answer(ex)
+            if not prompt or not answer:
+                skipped += 1
+                continue
+
+            eos_text = tokenizer.eos_token if tokenizer.eos_token is not None else ""
+            full_text = prompt + answer + eos_text
+
+            prompt_ids = tokenizer.encode(
+                prompt,
+                add_special_tokens=False,
+                truncation=True,
+                max_length=max_len,
             )
-            all_tokens.extend(tokens)
-            all_tokens.append(self.tokenizer.eos_token_id)
-            
-            if (i + 1) % 10000 == 0:
-                print(f"   Processed {i + 1}/{len(ds)} examples "
-                      f"({len(all_tokens) / 1e6:.1f}M tokens)")
-            
-            # GPU Keepalive: tiap 100k baris, sentuh GPU biar Colab gak curiga
-            if _keepalive_device and (i + 1) % 100000 == 0:
-                _ = torch.randn(64, 64, device=_keepalive_device) @ torch.randn(64, 64, device=_keepalive_device)
-                torch.cuda.synchronize()
-        
-        # Convert to tensor and chunk into sequences
-        all_tokens = torch.tensor(all_tokens, dtype=torch.long)
-        n_sequences = len(all_tokens) // (self.seq_len + 1)
-        all_tokens = all_tokens[:n_sequences * (self.seq_len + 1)]
-        self.data = all_tokens.view(n_sequences, self.seq_len + 1)
-        
-        # ===== SIMPAN CACHE KE DISK =====
-        print(f"💾 Menyimpan cache ke disk: {cache_path}")
-        torch.save(self.data, cache_path)
-        
-        print(f"✅ Dataset ready: {len(self.data)} sequences, "
-              f"{len(all_tokens) / 1e6:.1f}M tokens total")
-    
+
+            full_ids = tokenizer.encode(
+                full_text,
+                add_special_tokens=True,
+                truncation=True,
+                max_length=max_len,
+            )
+
+            if len(full_ids) <= 10:
+                skipped += 1
+                continue
+
+            labels = full_ids.copy()
+
+            prompt_len = min(len(prompt_ids), len(labels) - 1)
+            for i in range(prompt_len):
+                labels[i] = -1
+
+            self.samples.append(
+                {
+                    "input_ids": torch.tensor(full_ids, dtype=torch.long),
+                    "labels": torch.tensor(labels, dtype=torch.long),
+                }
+            )
+
+        print(f"SFT samples: {len(self.samples):,}")
+        print(f"Skipped: {skipped:,}")
+
+    def _build_prompt_and_answer(
+        self,
+        ex: Dict[str, Any]
+    ) -> Tuple[Optional[str], Optional[str]]:
+        instruction = str(ex.get("instruction", "")).strip()
+        input_text = str(ex.get("input", "")).strip()
+        output_text = str(ex.get("output", "")).strip()
+
+        if instruction and output_text:
+            return format_instruction_prompt(instruction, input_text), output_text
+
+        prompt_text = str(ex.get("prompt", "")).strip()
+        response_text = (
+            ex.get("response")
+            or ex.get("answer")
+            or ex.get("completion")
+            or ex.get("chosen")
+            or ""
+        )
+        response_text = str(response_text).strip()
+
+        if prompt_text and response_text:
+            return format_instruction_prompt(prompt_text, ""), response_text
+
+        return None, None
+
     def __len__(self) -> int:
-        return len(self.data)
-    
-    def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
-        chunk = self.data[idx]
-        return {
-            "input_ids": chunk[:-1],   # (seq_len,)
-            "targets": chunk[1:],       # (seq_len,)
-        }
+        return len(self.samples)
+
+    def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
+        return self.samples[idx]
 
 
-def create_dataloaders(
-    config: AuraLLMConfig,
-    tokenizer=None,
-    max_train_samples: int | None = None,
-    max_val_samples: int | None = 5000,
-) -> tuple[DataLoader, DataLoader]:
-    """Create train and validation dataloaders."""
-    
-    train_dataset = TextDataset(
-        config, split="train", tokenizer=tokenizer,
-        max_samples=max_train_samples,
-    )
-    val_dataset = TextDataset(
-        config, split="validation", tokenizer=tokenizer,
-        max_samples=max_val_samples,
-    )
-    
-    train_loader = DataLoader(
-        train_dataset,
-        batch_size=config.batch_size,
-        shuffle=True,
-        num_workers=0,
-        pin_memory=True,
-        drop_last=True,
-    )
-    
-    val_loader = DataLoader(
-        val_dataset,
-        batch_size=config.batch_size,
-        shuffle=False,
-        num_workers=0,
-        pin_memory=True,
-        drop_last=True,
-    )
-    
-    return train_loader, val_loader
+def collate_sft_batch(
+    batch: List[Dict[str, torch.Tensor]],
+    pad_id: int,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    max_len = max(x["input_ids"].size(0) for x in batch)
+
+    input_ids = torch.full((len(batch), max_len), pad_id, dtype=torch.long)
+    labels = torch.full((len(batch), max_len), -1, dtype=torch.long)
+
+    for i, x in enumerate(batch):
+        n = x["input_ids"].size(0)
+        input_ids[i, :n] = x["input_ids"]
+        labels[i, :n] = x["labels"]
+
+    return input_ids, labels

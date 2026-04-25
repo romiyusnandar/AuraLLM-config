@@ -10,68 +10,64 @@ from dataclasses import dataclass
 @dataclass
 class AuraLLMConfig:
     """Configuration for AuraLLM model variants."""
-    
+
     # Model architecture
-    vocab_size: int = 50257  # GPT-2 tokenizer vocab size
+    vocab_size: int = 32783
     max_seq_len: int = 256
     n_layers: int = 6
     n_heads: int = 6
-    n_kv_heads: int = 0      # KV heads for GQA (0 = same as n_heads = standard MHA)
+    n_kv_heads: int = 0
     n_embd: int = 384
-    n_inner: int = 1536      # 4 * n_embd (use 2.7x for SwiGLU-optimal)
-    dropout: float = 0.1
+    n_inner: int = 1536
+    dropout: float = 0.05
     bias: bool = False
-    
-    # Training
-    batch_size: int = 32
-    learning_rate: float = 1e-3
+
+    # Training metadata
+    batch_size: int = 16
+    learning_rate: float = 4e-4
     weight_decay: float = 0.1
     max_steps: int = 5000
-    warmup_steps: int = 200
+    warmup_steps: int = 250
     eval_interval: int = 250
     eval_steps: int = 20
     log_interval: int = 50
     save_interval: int = 1000
     gradient_accumulation_steps: int = 4
     grad_clip: float = 1.0
-    
-    # Data
-    dataset_name: str = "roneneldan/TinyStories"
-    
+
     # Paths
     output_dir: str = "checkpoints"
-    
+
     def __post_init__(self):
-        # Default n_kv_heads to n_heads (standard MHA) if not set
         if self.n_kv_heads <= 0:
             self.n_kv_heads = self.n_heads
-        # Validate GQA config
-        assert self.n_heads % self.n_kv_heads == 0, \
-            f"n_heads ({self.n_heads}) must be divisible by n_kv_heads ({self.n_kv_heads})"
-    
+
+        assert self.n_heads % self.n_kv_heads == 0, (
+            f"n_heads ({self.n_heads}) must be divisible by "
+            f"n_kv_heads ({self.n_kv_heads})"
+        )
+
+        assert self.n_embd % self.n_heads == 0, (
+            f"n_embd ({self.n_embd}) must be divisible by "
+            f"n_heads ({self.n_heads})"
+        )
+
     @property
     def n_params(self) -> int:
-        """Estimate total parameters (accurate for v2 architecture)."""
         head_dim = self.n_embd // self.n_heads
-        
-        # Token embedding (tied with lm_head, counted once)
-        emb = self.vocab_size * self.n_embd
-        
-        # Attention per layer: Q + K + V + Output projection
-        attn_q = self.n_embd * (self.n_heads * head_dim)      # Q proj
-        attn_k = self.n_embd * (self.n_kv_heads * head_dim)   # K proj (GQA)
-        attn_v = self.n_embd * (self.n_kv_heads * head_dim)   # V proj (GQA)
-        attn_o = self.n_embd * self.n_embd                     # Output proj
-        attn = self.n_layers * (attn_q + attn_k + attn_v + attn_o)
-        
-        # SwiGLU MLP per layer: gate + up + down
-        mlp = self.n_layers * (3 * self.n_embd * self.n_inner)
-        
-        # RMSNorm: 2 per layer + 1 final
-        norm = (2 * self.n_layers + 1) * self.n_embd
-        
-        return emb + attn + mlp + norm
 
+        emb = self.vocab_size * self.n_embd
+
+        attn_q = self.n_embd * (self.n_heads * head_dim)
+        attn_k = self.n_embd * (self.n_kv_heads * head_dim)
+        attn_v = self.n_embd * (self.n_kv_heads * head_dim)
+        attn_o = self.n_embd * self.n_embd
+        attn = self.n_layers * (attn_q + attn_k + attn_v + attn_o)
+
+        mlp = self.n_layers * (3 * self.n_embd * self.n_inner)
+        norm = (2 * self.n_layers + 1) * self.n_embd
+
+        return emb + attn + mlp + norm
 
 # Pre-defined configurations
 CONFIGS = {
