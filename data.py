@@ -1,10 +1,3 @@
-"""
-AuraLLM - Data Pipeline
-Supports:
-- Pretraining from tokenized .npy files
-- SFT with response-only loss masking
-"""
-
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -14,6 +7,9 @@ from torch.utils.data import Dataset
 
 
 def format_instruction_prompt(instruction: str, input_text: str = "") -> str:
+    """
+    Standard instruction prompt format used for SFT and inference.
+    """
     instruction = (instruction or "").strip()
     input_text = (input_text or "").strip()
 
@@ -35,11 +31,22 @@ def format_instruction_prompt(instruction: str, input_text: str = "") -> str:
 class PretrainTokenDataset(Dataset):
     """
     Dataset for pretraining from tokenized .npy file.
-    Expected shape: (N, seq_len)
+
+    Expected file shape:
+        (N, seq_len)
+
+    Example:
+        aura_tokens_256.npy -> shape (num_sequences, 256)
     """
+
     def __init__(self, npy_path: str | Path):
         self.npy_path = str(npy_path)
         self.data = np.load(self.npy_path, mmap_mode="r")
+
+        if len(self.data.shape) != 2:
+            raise ValueError(
+                f"Expected 2D array (N, seq_len), got shape={self.data.shape}"
+            )
 
     def __len__(self) -> int:
         return self.data.shape[0]
@@ -49,17 +56,27 @@ class PretrainTokenDataset(Dataset):
 
 
 def collate_pretrain_batch(batch: List[torch.Tensor]) -> torch.Tensor:
+    """
+    Stack fixed-length token rows into shape (B, T).
+    """
     return torch.stack(batch, dim=0)
 
 
 class SFTDataset(Dataset):
     """
     Generic SFT dataset with response-only labels.
-    Supports common formats such as:
+
+    Supported formats:
     - instruction / input / output
     - instruction / output
     - prompt / response
+    - prompt / answer
+    - prompt / completion
+
+    Labels are masked (-1) over the prompt region,
+    so loss is only computed on the response part.
     """
+
     def __init__(
         self,
         hf_data,
@@ -105,6 +122,7 @@ class SFTDataset(Dataset):
 
             labels = full_ids.copy()
 
+            # Mask prompt tokens so loss only applies to the answer.
             prompt_len = min(len(prompt_ids), len(labels) - 1)
             for i in range(prompt_len):
                 labels[i] = -1
@@ -121,8 +139,9 @@ class SFTDataset(Dataset):
 
     def _build_prompt_and_answer(
         self,
-        ex: Dict[str, Any]
+        ex: Dict[str, Any],
     ) -> Tuple[Optional[str], Optional[str]]:
+        # Format 1: instruction / input / output
         instruction = str(ex.get("instruction", "")).strip()
         input_text = str(ex.get("input", "")).strip()
         output_text = str(ex.get("output", "")).strip()
@@ -130,12 +149,12 @@ class SFTDataset(Dataset):
         if instruction and output_text:
             return format_instruction_prompt(instruction, input_text), output_text
 
+        # Format 2: prompt / response
         prompt_text = str(ex.get("prompt", "")).strip()
         response_text = (
             ex.get("response")
             or ex.get("answer")
             or ex.get("completion")
-            or ex.get("chosen")
             or ""
         )
         response_text = str(response_text).strip()
@@ -156,6 +175,13 @@ def collate_sft_batch(
     batch: List[Dict[str, torch.Tensor]],
     pad_id: int,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Pad variable-length SFT samples.
+
+    Returns:
+        input_ids: (B, T)
+        labels:    (B, T)
+    """
     max_len = max(x["input_ids"].size(0) for x in batch)
 
     input_ids = torch.full((len(batch), max_len), pad_id, dtype=torch.long)

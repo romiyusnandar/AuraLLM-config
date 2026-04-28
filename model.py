@@ -1,4 +1,6 @@
 ﻿import math
+from typing import Optional, Tuple
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -8,17 +10,20 @@ from .config import AuraLLMConfig
 
 
 class RMSNorm(nn.Module):
+    """Root Mean Square Layer Normalization."""
+
     def __init__(self, dim: int, eps: float = 1e-6):
         super().__init__()
         self.eps = eps
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        norm = torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
+        norm = torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
         return x * norm * self.weight
 
 
-def precompute_freqs_cis(dim: int, max_seq_len: int, theta: float = 10000.0):
+def precompute_freqs_cis(dim: int, max_seq_len: int, theta: float = 10000.0) -> torch.Tensor:
+    """Precompute RoPE frequencies."""
     freqs = 1.0 / (theta ** (torch.arange(0, dim, 2).float() / dim))
     t = torch.arange(max_seq_len).float()
     freqs = torch.outer(t, freqs)
@@ -26,12 +31,23 @@ def precompute_freqs_cis(dim: int, max_seq_len: int, theta: float = 10000.0):
     return freqs_cis
 
 
-def apply_rotary_emb(xq: torch.Tensor, xk: torch.Tensor, freqs_cis: torch.Tensor):
+def apply_rotary_emb(
+    xq: torch.Tensor,
+    xk: torch.Tensor,
+    freqs_cis: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Apply rotary embeddings.
+
+    Inputs:
+        xq, xk: (B, T, H, D)
+        freqs_cis: (T, D/2) complex tensor
+    """
     xq_complex = torch.view_as_complex(xq.float().reshape(*xq.shape[:-1], -1, 2))
     xk_complex = torch.view_as_complex(xk.float().reshape(*xk.shape[:-1], -1, 2))
 
-    freqs_cis = freqs_cis[:xq.shape[1]]
-    freqs_cis = freqs_cis[None, :, None, :]
+    freqs_cis = freqs_cis[: xq.shape[1]]
+    freqs_cis = freqs_cis[None, :, None, :]  # (1, T, 1, D/2)
 
     xq_out = torch.view_as_real(xq_complex * freqs_cis).flatten(-2)
     xk_out = torch.view_as_real(xk_complex * freqs_cis).flatten(-2)
@@ -40,8 +56,17 @@ def apply_rotary_emb(xq: torch.Tensor, xk: torch.Tensor, freqs_cis: torch.Tensor
 
 
 def repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
+    """
+    Repeat KV heads for GQA.
+
+    Input shape:
+        x: (B, n_kv_heads, T, head_dim)
+    Output shape:
+        (B, n_kv_heads * n_rep, T, head_dim)
+    """
     if n_rep == 1:
         return x
+
     B, n_kv_heads, T, head_dim = x.shape
     return (
         x[:, :, None, :, :]
@@ -51,16 +76,18 @@ def repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
 
 
 class SelfAttention(nn.Module):
+    """Multi-head self-attention with RoPE and optional GQA."""
+
     def __init__(self, config: AuraLLMConfig):
         super().__init__()
         assert config.n_embd % config.n_heads == 0
 
         self.n_heads = config.n_heads
-        self.n_kv_heads = getattr(config, "n_kv_heads", config.n_heads)
+        self.n_kv_heads = config.n_kv_heads
         self.n_rep = self.n_heads // self.n_kv_heads
         self.head_dim = config.n_embd // config.n_heads
 
-        self.q_proj = nn.Linear(config.n_embd, config.n_heads * self.head_dim, bias=config.bias)
+        self.q_proj = nn.Linear(config.n_embd, self.n_heads * self.head_dim, bias=config.bias)
         self.k_proj = nn.Linear(config.n_embd, self.n_kv_heads * self.head_dim, bias=config.bias)
         self.v_proj = nn.Linear(config.n_embd, self.n_kv_heads * self.head_dim, bias=config.bias)
         self.out_proj = nn.Linear(config.n_embd, config.n_embd, bias=config.bias)
@@ -75,9 +102,11 @@ class SelfAttention(nn.Module):
         k = self.k_proj(x).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
         v = self.v_proj(x).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
 
-        q_for_rope = q.transpose(1, 2)
-        k_for_rope = k.transpose(1, 2)
+        q_for_rope = q.transpose(1, 2)  # (B, T, H, D)
+        k_for_rope = k.transpose(1, 2)  # (B, T, H_kv, D)
+
         q_for_rope, k_for_rope = apply_rotary_emb(q_for_rope, k_for_rope, freqs_cis)
+
         q = q_for_rope.transpose(1, 2)
         k = k_for_rope.transpose(1, 2)
 
@@ -99,6 +128,8 @@ class SelfAttention(nn.Module):
 
 
 class SwiGLU(nn.Module):
+    """SwiGLU MLP block."""
+
     def __init__(self, config: AuraLLMConfig):
         super().__init__()
         self.gate_proj = nn.Linear(config.n_embd, config.n_inner, bias=config.bias)
@@ -114,6 +145,8 @@ class SwiGLU(nn.Module):
 
 
 class TransformerBlock(nn.Module):
+    """Single transformer block (pre-norm)."""
+
     def __init__(self, config: AuraLLMConfig):
         super().__init__()
         self.attn_norm = RMSNorm(config.n_embd)
@@ -128,6 +161,11 @@ class TransformerBlock(nn.Module):
 
 
 class AuraLLMModel(nn.Module):
+    """
+    AuraLLM v2
+    Decoder-only transformer language model.
+    """
+
     def __init__(self, config: AuraLLMConfig):
         super().__init__()
         self.config = config
@@ -136,14 +174,14 @@ class AuraLLMModel(nn.Module):
         self.token_emb = nn.Embedding(config.vocab_size, config.n_embd)
         self.drop = nn.Dropout(config.dropout)
 
-        self.layers = nn.ModuleList([
-            TransformerBlock(config) for _ in range(config.n_layers)
-        ])
+        self.layers = nn.ModuleList(
+            [TransformerBlock(config) for _ in range(config.n_layers)]
+        )
 
         self.norm = RMSNorm(config.n_embd)
         self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias=False)
 
-        # Weight tying
+        # weight tying
         self.lm_head.weight = self.token_emb.weight
 
         head_dim = config.n_embd // config.n_heads
@@ -152,16 +190,19 @@ class AuraLLMModel(nn.Module):
 
         self.apply(self._init_weights)
 
-        for pn, p in self.named_parameters():
-            if pn.endswith("out_proj.weight") or pn.endswith("down_proj.weight"):
-                torch.nn.init.normal_(p, mean=0.0, std=0.02 / math.sqrt(2 * config.n_layers))
+        for name, p in self.named_parameters():
+            if name.endswith("out_proj.weight") or name.endswith("down_proj.weight"):
+                nn.init.normal_(p, mean=0.0, std=0.02 / math.sqrt(2 * config.n_layers))
 
         n_params = sum(p.numel() for p in self.parameters())
-        n_kv_heads = getattr(config, "n_kv_heads", config.n_heads)
-        gqa_info = f", GQA {n_kv_heads}kv/{config.n_heads}q" if n_kv_heads != config.n_heads else ""
+        gqa_info = (
+            f", GQA {config.n_kv_heads}kv/{config.n_heads}q"
+            if config.n_kv_heads != config.n_heads
+            else ""
+        )
         print(
-            f"AuraLLM initialized: {n_params / 1e6:.2f}M parameters"
-            f" (L={config.n_layers}, H={config.n_heads}, D={config.n_embd}{gqa_info})"
+            f"AuraLLM initialized: {n_params / 1e6:.2f}M params "
+            f"(L={config.n_layers}, H={config.n_heads}, D={config.n_embd}{gqa_info})"
         )
 
     def gradient_checkpointing_enable(self):
@@ -171,24 +212,39 @@ class AuraLLMModel(nn.Module):
     def gradient_checkpointing_disable(self):
         self._gradient_checkpointing = False
 
-    def _init_weights(self, module):
+    def _init_weights(self, module: nn.Module):
         if isinstance(module, nn.Linear):
-            torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
+            nn.init.normal_(module.weight, mean=0.0, std=0.02)
             if module.bias is not None:
-                torch.nn.init.zeros_(module.bias)
+                nn.init.zeros_(module.bias)
         elif isinstance(module, nn.Embedding):
-            torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
+            nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
-    def forward(self, input_ids: torch.Tensor, targets: torch.Tensor | None = None):
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        targets: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """
+        Args:
+            input_ids: (B, T)
+            targets: (B, T) or None
+
+        Returns:
+            logits: (B, T, vocab_size)
+            loss: scalar or None
+        """
         B, T = input_ids.shape
+
         assert T <= self.config.max_seq_len, (
-            f"Sequence length {T} exceeds max {self.config.max_seq_len}"
+            f"Sequence length {T} exceeds max_seq_len={self.config.max_seq_len}"
         )
 
-        assert input_ids.min() >= 0, f"input_ids.min()={input_ids.min().item()} < 0"
-        assert input_ids.max() < self.config.vocab_size, (
-            f"input_ids.max()={input_ids.max().item()} >= vocab_size={self.config.vocab_size}"
-        )
+        if torch.numel(input_ids) > 0:
+            assert int(input_ids.min()) >= 0, f"input_ids.min()={int(input_ids.min())} < 0"
+            assert int(input_ids.max()) < self.config.vocab_size, (
+                f"input_ids.max()={int(input_ids.max())} >= vocab_size={self.config.vocab_size}"
+            )
 
         x = self.drop(self.token_emb(input_ids))
         freqs_cis = self.freqs_cis[:T]
@@ -216,12 +272,15 @@ class AuraLLMModel(nn.Module):
     def generate(
         self,
         input_ids: torch.Tensor,
-        max_new_tokens: int = 200,
-        temperature: float = 0.8,
+        max_new_tokens: int = 100,
+        temperature: float = 0.7,
         top_k: int = 50,
         top_p: float = 0.9,
-        eos_token_id: int | None = None,
+        eos_token_id: Optional[int] = None,
     ) -> torch.Tensor:
+        """
+        Autoregressive generation.
+        """
         self.eval()
 
         for _ in range(max_new_tokens):
@@ -249,6 +308,7 @@ class AuraLLMModel(nn.Module):
 
                     sorted_probs[sorted_indices_to_remove] = 0
                     sorted_probs = sorted_probs / sorted_probs.sum(dim=-1, keepdim=True)
+
                     sampled = torch.multinomial(sorted_probs, num_samples=1)
                     next_token = sorted_indices.gather(1, sampled)
                 else:
